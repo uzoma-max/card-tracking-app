@@ -9,6 +9,8 @@ A free, simple web app for a card department to account for every card from prod
 - Location list of 33 states, 382 LGAs, 2,184 wards and 44,161 communities (`data/State-Ward.csv`)
 - Drill-down totals by State, LGA and Ward: head count, ordered, received, distributed, damaged/lost, still at production, in store, coverage %
 - Movements log: Sent to Production, Received from Production, Distributed to Field, Damaged / Lost, each with date, reference, ward, quantity, officer and approver
+- Card Services sections matching the department's folders: production batches, delivery notes, instant cards, card trackers, card summary and a quarterly report (Excel download)
+- Personalised and instant cards tracked separately, each movement tagged with its production batch
 - Balance checks stop entries that don't add up (e.g. distributing more than is in store)
 - Roles: **admin** (records & approves, manages wards/users), **officer** (records; needs approval), **viewer** (view & export)
 - Nothing is deleted: wrong entries are voided with a reason; full audit trail of sign-ins and changes

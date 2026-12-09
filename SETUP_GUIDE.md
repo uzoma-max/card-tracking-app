@@ -72,6 +72,8 @@ Head count is entered per ward (click **Edit** on a ward, or import a sheet that
 ## Daily use
 
 - **Record a movement**: Movements tab › choose the type, date, quantity, the ward (State › LGA › Ward) and, if you know it, the community, the officer who handled it, a reference number (waybill, delivery note) and remarks. The app shows the ward's current balance and stops entries that do not add up, for example distributing more cards than are in store.
+- **Card type and batch**: each movement is marked as a **personalised** or **instant** card, and can carry a production batch name such as "7th Upload Produce" or "SUPPLEMENTARY BATCH". Balances are kept separately for the two card types, so instant cards in store cannot be issued as personalised ones.
+- **Card Services sections**: the dashboard has a tile for each section of the department's Drive folder. **Production batches** shows every batch with cards sent, received, issued and outstanding. **Delivery notes** lists each delivery note number and what it covered. **Instant cards** shows instant card stock on its own. **Quarterly report** gives the figures for any quarter and downloads them as Excel.
 - **Approve**: officers' entries show as *Pending* with a count on the Movements tab. Admins click **Approve** or **Reject** (with a reason). Only approved entries count in the totals.
 - **Mistakes**: an approved movement is never deleted. An admin clicks **Void** and gives a reason. It stays in the log, marked Voided, and stops counting.
 - **Totals by area**: switch between State, LGA and Ward, or click any row to go one level down.

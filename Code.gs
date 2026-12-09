@@ -32,7 +32,7 @@ var TABLES = {
   },
   movements: {
     name: 'Movements Log',
-    headers: ['Movement ID', 'Date', 'Reference No.', 'Ward ID', 'Community', 'Movement Type', 'Quantity',
+    headers: ['Movement ID', 'Date', 'Reference No.', 'Batch No.', 'Card Type', 'Ward ID', 'Community', 'Movement Type', 'Quantity',
       'Officer (handled by)', 'Recorded By', 'Recorded At', 'Status', 'Approved By',
       'Approved At', 'Remarks', 'Status Note']
   },
@@ -41,6 +41,7 @@ var TABLES = {
 
 var TYPES = ['Sent to Production', 'Received from Production', 'Distributed to Field', 'Damaged / Lost'];
 var ROLES = ['admin', 'officer', 'viewer'];
+var CARD_TYPES = ['Personalised', 'Instant'];
 
 var STATES = [
   ['Abia', 'Umuahia'], ['Adamawa', 'Yola'], ['Akwa Ibom', 'Uyo'], ['Anambra', 'Awka'],
@@ -163,16 +164,16 @@ var ACTIONS = {
       var m = validateMovement_(p);
       var isAdmin = user.role === 'admin';
       // Checked now for everyone, and checked again when an admin approves.
-      checkBalance_(m.wardId, m.type, m.quantity);
+      checkBalance_(m.wardId, m.type, m.quantity, m.cardType);
       var id = nextMovementId_();
       var status = isAdmin ? 'Approved' : 'Pending';
       appendRows_('movements', [[
-        id, m.date, m.reference, m.wardId, m.community, m.type, m.quantity, m.officer || user.fullName,
+        id, m.date, m.reference, m.batch, m.cardType, m.wardId, m.community, m.type, m.quantity, m.officer || user.fullName,
         user.username, now_(), status, isAdmin ? user.fullName : '', isAdmin ? now_() : '',
         m.remarks, ''
       ]]);
       audit_(user.username, 'Recorded movement ' + id + ' (' + status + ')',
-        m.type + ', ' + m.quantity + ' cards, ward ' + m.wardId + (m.community ? ' (' + m.community + ')' : ''));
+        m.type + ', ' + m.quantity + ' ' + m.cardType.toLowerCase() + ' cards' + (m.batch ? ', batch ' + m.batch : '') + ', ward ' + m.wardId + (m.community ? ' (' + m.community + ')' : ''));
       return { id: id, status: status };
     });
   },
@@ -183,7 +184,7 @@ var ACTIONS = {
       var hit = findRow_('movements', 'Movement ID', p.id);
       if (!hit) throw new Error('Movement not found.');
       if (hit.row.Status !== 'Pending') throw new Error('Only pending movements can be approved.');
-      checkBalance_(hit.row['Ward ID'], hit.row['Movement Type'], num_(hit.row.Quantity));
+      checkBalance_(hit.row['Ward ID'], hit.row['Movement Type'], num_(hit.row.Quantity), cardTypeOf_(hit.row));
       updateRow_('movements', hit.row, { 'Status': 'Approved', 'Approved By': user.fullName, 'Approved At': now_() });
       audit_(user.username, 'Approved movement ' + p.id, '');
       return true;
@@ -235,7 +236,7 @@ var ACTIONS = {
         try {
           var m = validateMovement_(r, wardIds);
           var id = 'MV-' + pad_(startNum + out.length + 1, 5);
-          out.push([id, m.date, m.reference, m.wardId, m.community, m.type, m.quantity, m.officer || '',
+          out.push([id, m.date, m.reference, m.batch, m.cardType, m.wardId, m.community, m.type, m.quantity, m.officer || '',
             user.username, now_(), 'Approved', r.approvedBy ? String(r.approvedBy) : user.fullName, now_(),
             m.remarks, 'Imported from Excel']);
         } catch (e) {
@@ -422,10 +423,16 @@ function validateMovement_(p, wardIdSet) {
   return {
     date: date, type: type, quantity: quantity, wardId: wardId, community: community,
     reference: String(p.reference || '').trim(),
+    batch: String(p.batch || '').trim(),
+    cardType: matchCardType_(p.cardType),
     officer: String(p.officer || '').trim(),
     remarks: String(p.remarks || '').trim()
   };
 }
+
+/** Personalised unless the value says instant. */
+function matchCardType_(v) { return /instant/i.test(String(v || '')) ? 'Instant' : 'Personalised'; }
+function cardTypeOf_(row) { return matchCardType_(row['Card Type']); }
 
 function matchType_(t) {
   var k = String(t || '').toLowerCase().replace(/[^a-z]/g, '');
@@ -435,12 +442,13 @@ function matchType_(t) {
   return null;
 }
 
-/** Totals for one ward from APPROVED movements. */
-function wardTotals_(wardId, skipId) {
+/** Totals for one ward and card type from APPROVED movements. */
+function wardTotals_(wardId, skipId, cardType) {
   var t = { ordered: 0, received: 0, distributed: 0, damaged: 0 };
   readTable_('movements').forEach(function (m) {
     if (String(m['Ward ID']) !== String(wardId) || m.Status !== 'Approved') return;
     if (skipId && m['Movement ID'] === skipId) return;
+    if (cardTypeOf_(m) !== cardType) return;
     var q = num_(m.Quantity);
     switch (m['Movement Type']) {
       case TYPES[0]: t.ordered += q; break;
@@ -455,20 +463,21 @@ function wardTotals_(wardId, skipId) {
 }
 
 /** Stops a movement that would make the ward's counts go below zero. */
-function checkBalance_(wardId, type, quantity) {
-  var t = wardTotals_(wardId);
+function checkBalance_(wardId, type, quantity, cardType) {
+  var t = wardTotals_(wardId, null, cardType);
+  var what = cardType.toLowerCase() + ' cards';
   if (type === TYPES[1] && quantity > t.atProduction) {
-    throw new Error('Only ' + fmtN_(t.atProduction) + ' cards for this ward are still at production (ordered ' +
+    throw new Error('Only ' + fmtN_(t.atProduction) + ' ' + what + ' for this ward are still at production (ordered ' +
       fmtN_(t.ordered) + ', received ' + fmtN_(t.received) + '). Record the order first, or check the quantity.');
   }
   if ((type === TYPES[2] || type === TYPES[3]) && quantity > t.inStore) {
-    throw new Error('Only ' + fmtN_(t.inStore) + ' cards for this ward are in store. You cannot ' +
+    throw new Error('Only ' + fmtN_(t.inStore) + ' ' + what + ' for this ward are in store. You cannot ' +
       (type === TYPES[2] ? 'distribute' : 'write off') + ' ' + fmtN_(quantity) + '.');
   }
 }
 
 function checkVoid_(row) {
-  var t = wardTotals_(row['Ward ID'], row['Movement ID']);
+  var t = wardTotals_(row['Ward ID'], row['Movement ID'], cardTypeOf_(row));
   if (t.atProduction < 0 || t.inStore < 0) {
     throw new Error('Voiding this would make the ward\'s balance negative. Void the later movements that depend on it first.');
   }
@@ -715,6 +724,7 @@ function nextMovementId_() { return 'MV-' + pad_(movementCount_() + 1, 5); }
 function movementOut_(m) {
   return {
     id: m['Movement ID'], date: normDate_(m.Date) || fmtCell_(m.Date), reference: m['Reference No.'],
+    batch: String(m['Batch No.'] || ''), cardType: cardTypeOf_(m),
     wardId: String(m['Ward ID']), community: m.Community, type: m['Movement Type'], quantity: num_(m.Quantity),
     officer: m['Officer (handled by)'], recordedBy: m['Recorded By'], recordedAt: fmtCell_(m['Recorded At']),
     status: m.Status, approvedBy: m['Approved By'], approvedAt: fmtCell_(m['Approved At']),

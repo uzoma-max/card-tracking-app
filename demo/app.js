@@ -2,6 +2,7 @@
  * Card Tracking: browser side
  * ===================================================================== */
 var TYPES = ['Sent to Production', 'Received from Production', 'Distributed to Field', 'Damaged / Lost'];
+var CARD_TYPES = ['Personalised', 'Instant'];
 var TYPE_COLOR = {
   'Sent to Production': 'var(--c-ordered)', 'Received from Production': 'var(--c-received)',
   'Distributed to Field': 'var(--c-distributed)', 'Damaged / Lost': 'var(--c-damaged)'
@@ -9,7 +10,8 @@ var TYPE_COLOR = {
 var S = {
   token: null, user: null, data: null, view: 'dashboard',
   sum: { level: 'state', state: '', lga: '', q: '', limit: 300 },
-  mv: { q: '', type: '', status: '', state: '', from: '', to: '', limit: 200 },
+  mv: { q: '', type: '', status: '', state: '', from: '', to: '', card: '', batch: '', ref: '', limit: 200 },
+  rep: { year: '', q: '' },
   wd: { q: '', state: '', lga: '', limit: 300 },
   form: {}, users: null, audit: null
 };
@@ -77,25 +79,38 @@ function addInto(t, r) {
   return t;
 }
 
-/** Builds S.rows: every ward with its totals from APPROVED movements. */
+function addMove(r, m) {
+  if (m.type === TYPES[0]) r.ordered += m.quantity;
+  else if (m.type === TYPES[1]) r.received += m.quantity;
+  else if (m.type === TYPES[2]) r.distributed += m.quantity;
+  else if (m.type === TYPES[3]) r.damaged += m.quantity;
+}
+
+/**
+ * Builds S.rows: every ward with its totals from APPROVED movements (all card types),
+ * and S.rowsBy[cardType] / S.byType[cardType][wardId]: the same split by card type.
+ */
 function compute() {
-  var d = S.data, byId = {};
+  var d = S.data, byId = {}, byType = {};
+  CARD_TYPES.forEach(function (c) { byType[c] = {}; });
   d.wards.forEach(function (w) {
     var r = Object.assign({}, w, blank());
     r.head = w.head; byId[w.id] = r;
+    CARD_TYPES.forEach(function (c) { byType[c][w.id] = Object.assign({}, w, blank(), { head: w.head }); });
   });
   d.movements.forEach(function (m) {
     var r = byId[m.wardId];
     if (!r) return;
-    if (m.status === 'Pending') { r.pending += 1; return; }
+    var rt = byType[m.cardType || 'Personalised'][m.wardId];
+    if (m.status === 'Pending') { r.pending += 1; rt.pending += 1; return; }
     if (m.status !== 'Approved') return;
-    if (m.type === TYPES[0]) r.ordered += m.quantity;
-    else if (m.type === TYPES[1]) r.received += m.quantity;
-    else if (m.type === TYPES[2]) r.distributed += m.quantity;
-    else if (m.type === TYPES[3]) r.damaged += m.quantity;
+    addMove(r, m); addMove(rt, m);
   });
   S.byId = byId;
+  S.byType = byType;
   S.rows = d.wards.map(function (w) { return finish(byId[w.id]); });
+  S.rowsBy = {};
+  CARD_TYPES.forEach(function (c) { S.rowsBy[c] = d.wards.map(function (w) { return finish(byType[c][w.id]); }); });
   S.capital = {};
   d.states.forEach(function (s) { S.capital[s.state] = s.capital; });
   S.pendingCount = d.movements.filter(function (m) { return m.status === 'Pending'; }).length;
@@ -116,9 +131,9 @@ function total(rows) {
   t.wards = rows.reduce(function (a, r) { return a + (r.wards || 1); }, 0);
   return finish(t);
 }
-function stateRows() {
+function stateRows(rows) {
   var got = {};
-  rollup(S.rows, ['state']).forEach(function (r) { got[r.state] = r; });
+  rollup(rows || S.rows, ['state']).forEach(function (r) { got[r.state] = r; });
   return S.data.states.map(function (s) {
     var r = got[s.state] || finish(Object.assign(blank(), { state: s.state }));
     r.capital = s.capital;
@@ -130,7 +145,8 @@ function stateRows() {
 var ICON = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/></svg>';
 
 function renderShell() {
-  var tabs = [['dashboard', 'Dashboard'], ['summary', 'Totals by area'], ['movements', 'Movements'], ['wards', 'Ward register']];
+  var tabs = [['dashboard', 'Dashboard'], ['summary', 'Card summary'], ['movements', 'Card trackers'], ['batches', 'Production batches'],
+    ['notes', 'Delivery notes'], ['instant', 'Instant cards'], ['report', 'Quarterly report'], ['wards', 'Ward register']];
   if (isAdmin()) tabs.push(['users', 'Users'], ['audit', 'Audit trail']);
   $('#app').innerHTML =
     '<header class="topbar"><div class="brand">' + ICON + 'Card Tracking</div>' +
@@ -157,7 +173,10 @@ function renderShell() {
 }
 
 function renderView() {
-  var v = { dashboard: viewDashboard, summary: viewSummary, movements: viewMovements, wards: viewWards, users: viewUsers, audit: viewAudit }[S.view] || viewDashboard;
+  var v = {
+    dashboard: viewDashboard, summary: viewSummary, movements: viewMovements, batches: viewBatches, notes: viewNotes,
+    instant: viewInstant, report: viewReport, wards: viewWards, users: viewUsers, audit: viewAudit
+  }[S.view] || viewDashboard;
   v($('#main'));
 }
 
@@ -245,7 +264,7 @@ function viewDashboard(el) {
     kp('Still at production', fmt(t.atProduction), 'ordered but not yet received', 'var(--c-ordered)') +
     kp('Damaged / lost', fmt(t.damaged), 'written off', 'var(--c-damaged)') +
     kp('Not yet covered', fmt(Math.max(0, t.head - t.distributed)), 'people still without cards', 'var(--warn)') +
-    '</div>' +
+    '</div>' + servicesHtml() +
     '<div class="card"><div class="card-head"><h3>Where the ordered cards are now</h3></div>' +
     '<div class="flow" role="img" aria-label="Share of ordered cards by stage">' +
     '<div style="width:' + w(t.distributed) + '%;background:var(--c-distributed)" title="Distributed ' + fmt(t.distributed) + '"></div>' +
@@ -258,6 +277,9 @@ function viewDashboard(el) {
     '</div></div>' +
     '<div class="card"><div class="card-head"><h3>By state</h3><span class="muted">Click a state to see its LGAs</span></div>' +
     sumTable(states, 'state', true) + '</div>';
+  el.querySelectorAll('[data-go]').forEach(function (a) {
+    a.onclick = function () { S.view = a.dataset.go; renderShell(); window.scrollTo(0, 0); };
+  });
   var gp = $('#go-pending');
   if (gp) gp.onclick = function (e) { e.preventDefault(); S.view = 'movements'; S.mv.status = 'Pending'; renderShell(); };
   bindDrill(el, 'state');
@@ -392,12 +414,15 @@ function viewMovements(el) {
   var list = S.data.movements.filter(function (m) {
     var w = S.byId[m.wardId] || {};
     if (f.type && m.type !== f.type) return false;
+    if (f.card && m.cardType !== f.card) return false;
+    if (f.batch && (m.batch || '') !== (f.batch === NO_BATCH ? '' : f.batch)) return false;
+    if (f.ref && m.reference !== f.ref) return false;
     if (f.status && m.status !== f.status) return false;
     if (f.state && w.state !== f.state) return false;
     if (f.from && m.date < f.from) return false;
     if (f.to && m.date > f.to) return false;
     if (f.q) {
-      var hay = [m.id, m.reference, m.wardId, w.lga, m.community, w.ward, m.officer, m.approvedBy, m.remarks].join(' ').toLowerCase();
+      var hay = [m.id, m.reference, m.batch, m.wardId, w.lga, m.community, w.ward, m.officer, m.approvedBy, m.remarks].join(' ').toLowerCase();
       if (hay.indexOf(f.q.toLowerCase()) < 0) return false;
     }
     return true;
@@ -407,9 +432,13 @@ function viewMovements(el) {
 
   var html = '';
   if (canRecord()) html += '<div class="card" id="rec-card">' + recordFormHtml() + '</div>';
-  html += '<div class="card"><div class="card-head"><h2>Movements log</h2><span class="muted">' + fmt(list.length) + ' shown</span></div>' +
+  var pinned = (f.batch ? '<span class="pill Pending">Batch: ' + esc(f.batch === NO_BATCH ? 'no batch number' : f.batch) + '</span> ' : '') +
+    (f.ref ? '<span class="pill Pending">Delivery note: ' + esc(f.ref) + '</span> ' : '');
+  html += '<div class="card"><div class="card-head"><h2>Card trackers: movements log</h2><span class="muted">' + fmt(list.length) + ' shown</span></div>' +
+    (pinned ? '<div style="margin-bottom:12px">' + pinned + '<button class="btn sm" id="m-unpin">Show all movements</button></div>' : '') +
     '<div class="filters">' +
-    '<input id="m-q" placeholder="Search ID, reference, ward, officer…" value="' + esc(f.q) + '">' +
+    '<input id="m-q" placeholder="Search ID, delivery note, batch, ward, officer…" value="' + esc(f.q) + '">' +
+    sel('m-card', [['', 'All card types']].concat(CARD_TYPES.map(function (t) { return [t, t + ' cards']; })), f.card) +
     sel('m-type', [['', 'All types']].concat(TYPES.map(function (t) { return [t, t]; })), f.type) +
     sel('m-status', [['', 'Any status'], ['Approved', 'Approved'], ['Pending', 'Pending approval'], ['Rejected', 'Rejected'], ['Voided', 'Voided']], f.status) +
     sel('m-state', [['', 'All states']].concat(S.data.states.map(function (s) { return [s.state, s.state]; })), f.state) +
@@ -417,15 +446,16 @@ function viewMovements(el) {
     '<input id="m-to" type="date" title="To date" value="' + esc(f.to) + '">' +
     '</div>' +
     '<div class="legend" style="margin:-4px 0 12px">' + TYPES.map(function (t) { return leg(TYPE_COLOR[t], t + ' (approved)', sumQ[t] || 0); }).join('') + '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Date</th><th>ID / Ref.</th><th>Ward</th><th>Type</th><th class="num">Quantity</th>' +
+    '<div class="table-wrap"><table><thead><tr><th>Date</th><th>ID / Delivery note</th><th>Batch / Card type</th><th>Ward</th><th>Type</th><th class="num">Quantity</th>' +
     '<th>Officer</th><th>Status</th><th>Approved by</th><th>Remarks</th>' + (isAdmin() ? '<th></th>' : '') + '</tr></thead><tbody>' +
-    (list.length ? '' : '<tr><td colspan="10" class="muted">No movements match.</td></tr>') +
+    (list.length ? '' : '<tr><td colspan="11" class="muted">No movements match.</td></tr>') +
     list.slice(0, f.limit).map(function (m) {
       var w = S.byId[m.wardId] || {};
       var act = '';
       if (isAdmin() && m.status === 'Pending') act = '<button class="btn sm primary" data-ap="' + esc(m.id) + '">Approve</button> <button class="btn sm danger" data-rj="' + esc(m.id) + '">Reject</button>';
       if (isAdmin() && m.status === 'Approved') act = '<button class="btn sm danger" data-vd="' + esc(m.id) + '">Void</button>';
       return '<tr><td style="white-space:nowrap">' + esc(m.date) + '</td><td style="white-space:nowrap"><b>' + esc(m.id) + '</b>' + (m.reference ? '<br><span class="muted">' + esc(m.reference) + '</span>' : '') + '</td>' +
+        '<td style="white-space:nowrap">' + (m.batch ? esc(m.batch) : '<span class="muted">No batch</span>') + '<br><span class="muted">' + esc(m.cardType) + '</span></td>' +
         '<td>' + esc(w.ward || m.wardId) + (m.community ? ' <span class="muted">(' + esc(m.community) + ')</span>' : '') + '<br><span class="muted">' + esc([w.lga, w.state].filter(Boolean).join(', ')) + '</span></td>' +
         '<td style="white-space:nowrap"><span class="type-dot" style="background:' + TYPE_COLOR[m.type] + '"></span>' + esc(m.type) + '</td>' +
         '<td class="num">' + fmt(m.quantity) + '</td><td>' + esc(m.officer) + '<br><span class="muted">entered by ' + esc(m.recordedBy) + '</span></td>' +
@@ -440,6 +470,8 @@ function viewMovements(el) {
   el.innerHTML = html;
 
   searchBox('#m-q', function (v) { f.q = v; });
+  $('#m-card').onchange = function () { f.card = this.value; renderView(); };
+  if ($('#m-unpin')) $('#m-unpin').onclick = function () { f.batch = ''; f.ref = ''; renderView(); };
   $('#m-type').onchange = function () { f.type = this.value; renderView(); };
   $('#m-status').onchange = function () { f.status = this.value; renderView(); };
   $('#m-state').onchange = function () { f.state = this.value; renderView(); };
@@ -471,15 +503,18 @@ function recordFormHtml() {
   var wards = S.rows.filter(function (r) { return r.state === F.state && r.lga === F.lga; })
     .sort(function (a, b) { return a.ward.localeCompare(b.ward); });
   var statesWithWards = uniq(S.rows.map(function (r) { return r.state; }));
-  var w = F.wardId ? S.byId[F.wardId] : null;
+  if (!F.cardType) F.cardType = CARD_TYPES[0];
+  var w = F.wardId ? S.byType[F.cardType][F.wardId] : null;
   var comms = w ? sortAlpha(commList(w)) : [];
+  var batches = sortAlpha(uniq(S.data.movements.map(function (m) { return m.batch; }).filter(Boolean)));
   var bal = '';
   if (w) {
     var hint = '';
-    if (F.type === TYPES[1]) hint = 'You can receive up to <b>' + fmt(w.atProduction) + '</b> more cards for this ward.';
-    if (F.type === TYPES[2] || F.type === TYPES[3]) hint = 'You can ' + (F.type === TYPES[2] ? 'distribute' : 'write off') + ' up to <b>' + fmt(w.inStore) + '</b> cards (the in-store balance).';
+    var what = F.cardType.toLowerCase() + ' cards';
+    if (F.type === TYPES[1]) hint = 'You can receive up to <b>' + fmt(w.atProduction) + '</b> more ' + what + ' for this ward.';
+    if (F.type === TYPES[2] || F.type === TYPES[3]) hint = 'You can ' + (F.type === TYPES[2] ? 'distribute' : 'write off') + ' up to <b>' + fmt(w.inStore) + '</b> ' + what + ' (the in-store balance).';
     if (F.type === TYPES[0]) hint = 'Head count still not ordered for: <b>' + fmt(Math.max(0, w.head - w.ordered)) + '</b>.';
-    bal = '<div style="grid-column:1/-1"><div class="muted" style="font-size:12px;font-weight:600">Current balance for ' + esc(w.ward) + ' ward (' + esc(w.id) + ')</div>' +
+    bal = '<div style="grid-column:1/-1"><div class="muted" style="font-size:12px;font-weight:600">Current ' + esc(F.cardType.toLowerCase()) + ' card balance for ' + esc(w.ward) + ' ward (' + esc(w.id) + ')</div>' +
       '<div class="balance"><div>Head count<b>' + fmt(w.head) + '</b></div><div>Ordered<b>' + fmt(w.ordered) + '</b></div>' +
       '<div>Still at production<b>' + fmt(w.atProduction) + '</b></div><div>In store<b>' + fmt(w.inStore) + '</b></div>' +
       '<div>Distributed<b>' + fmt(w.distributed) + '</b></div></div>' +
@@ -492,14 +527,17 @@ function recordFormHtml() {
     '<div class="field"><label for="r-type">Movement type</label>' + sel('r-type', TYPES.map(function (t) { return [t, t]; }), F.type) + '</div>' +
     '<div class="field"><label for="r-date">Date</label><input id="r-date" type="date" required value="' + esc(F.date) + '" max="' + today() + '"></div>' +
     '<div class="field"><label for="r-qty">Quantity (cards)</label><input id="r-qty" type="number" min="1" step="1" required value="' + esc(F.quantity || '') + '"></div>' +
-    '<div class="field"><label for="r-ref">Reference / document no.</label><input id="r-ref" placeholder="e.g. waybill or delivery note" value="' + esc(F.reference || '') + '"></div>' +
+    '<div class="field"><label for="r-ref">Delivery note / reference no.</label><input id="r-ref" placeholder="e.g. delivery note or waybill no." value="' + esc(F.reference || '') + '"></div>' +
+    '<div class="field"><label for="r-card">Card type</label>' + sel('r-card', CARD_TYPES.map(function (t) { return [t, t + ' cards']; }), F.cardType) + '</div>' +
+    '<div class="field"><label for="r-batch">Production batch no.</label><input id="r-batch" list="dl-batch" placeholder="e.g. 7th Upload Produce" value="' + esc(F.batch || '') + '">' +
+    '<datalist id="dl-batch">' + batches.map(function (b) { return '<option value="' + esc(b) + '">'; }).join('') + '</datalist></div>' +
     '<div class="field"><label for="r-state">State</label>' + sel('r-state', [['', 'Choose state']].concat(sortAlpha(statesWithWards).map(function (s) { return [s, s]; })), F.state) + '</div>' +
     '<div class="field"><label for="r-lga">LGA</label>' + sel('r-lga', [['', F.state ? 'Choose LGA' : 'Choose a state first']].concat(lgas.map(function (s) { return [s, s]; })), F.lga) + '</div>' +
     '<div class="field"><label for="r-ward">Ward</label>' + sel('r-ward', [['', F.lga ? 'Choose ward' : 'Choose an LGA first']].concat(wards.map(function (r) { return [r.id, r.ward + ' (' + r.id + ')']; })), F.wardId) + '</div>' +
     '<div class="field"><label for="r-comm">Community (optional)</label>' + sel('r-comm', [['', w ? (comms.length ? 'Whole ward / not specified' : 'No communities listed') : 'Choose a ward first']].concat(comms.map(function (c) { return [c, c]; })), F.community) + '</div>' +
     bal +
     '<div class="field"><label for="r-off">Officer (handled by)</label><input id="r-off" required value="' + esc(F.officer) + '"></div>' +
-    '<div class="field span2"><label for="r-rem">Remarks</label><input id="r-rem" placeholder="Optional. Required for damaged / lost" value="' + esc(F.remarks || '') + '"></div>' +
+    '<div class="field"><label for="r-rem">Remarks</label><input id="r-rem" placeholder="Optional. Required for damaged / lost" value="' + esc(F.remarks || '') + '"></div>' +
     '<div class="field" style="justify-content:flex-end"><button class="btn primary" type="submit">Save movement</button></div>' +
     '</form>';
 }
@@ -509,10 +547,11 @@ function bindRecordForm() {
   var keep = function () {
     F.type = $('#r-type').value; F.date = $('#r-date').value; F.quantity = $('#r-qty').value;
     F.reference = $('#r-ref').value; F.officer = $('#r-off').value; F.remarks = $('#r-rem').value;
-    F.community = $('#r-comm').value;
+    F.community = $('#r-comm').value; F.cardType = $('#r-card').value; F.batch = $('#r-batch').value;
   };
   var redraw = function () { keep(); $('#rec-card').innerHTML = recordFormHtml(); bindRecordForm(); };
   $('#r-type').onchange = redraw;
+  $('#r-card').onchange = redraw;
   $('#r-state').onchange = function () { F.state = this.value; F.lga = F.wardId = ''; $('#r-comm').value = ''; redraw(); };
   $('#r-lga').onchange = function () { F.lga = this.value; F.wardId = ''; $('#r-comm').value = ''; redraw(); };
   $('#r-ward').onchange = function () { F.wardId = this.value; $('#r-comm').value = ''; redraw(); };
@@ -523,6 +562,7 @@ function bindRecordForm() {
     var btn = this.querySelector('button[type=submit]'); btn.disabled = true;
     call('recordMovement', {
       date: F.date, type: F.type, quantity: Number(F.quantity), wardId: F.wardId, community: F.community,
+      cardType: F.cardType, batch: F.batch,
       reference: F.reference, officer: F.officer, remarks: F.remarks
     }).then(function (r) {
       toast(r.id + ' saved' + (r.status === 'Pending' ? '. It is waiting for approval.' : ' and approved.'));
@@ -530,6 +570,213 @@ function bindRecordForm() {
       return load();
     }).catch(function (err) { btn.disabled = false; toast(err.message, 'err'); });
   };
+}
+
+/* ---------------- Card Services sections ---------------- */
+var NO_BATCH = '\u0000none';
+
+function approved() { return S.data.movements.filter(function (m) { return m.status === 'Approved'; }); }
+
+/** Batches built from approved movements; movements without a batch number form one group. */
+function batchRows() {
+  var map = {}, order = [];
+  S.data.movements.forEach(function (m) {
+    if (m.status !== 'Approved' && m.status !== 'Pending') return;
+    var k = m.batch || NO_BATCH;
+    var b = map[k];
+    if (!b) {
+      b = map[k] = Object.assign(blank(), { batch: k, first: m.date, last: m.date, types: {}, states: {}, wardSet: {}, notes: {} });
+      order.push(k);
+    }
+    if (m.status === 'Pending') { b.pending += 1; return; }
+    addMove(b, m);
+    b.types[m.cardType] = 1;
+    var w = S.byId[m.wardId]; if (w) b.states[w.state] = 1;
+    b.wardSet[m.wardId] = 1;
+    if (m.reference) b.notes[m.reference] = 1;
+    if (m.date < b.first) b.first = m.date;
+    if (m.date > b.last) b.last = m.date;
+  });
+  return order.map(function (k) { return finish(map[k]); }).sort(function (a, b) {
+    if (a.batch === NO_BATCH) return 1;
+    if (b.batch === NO_BATCH) return -1;
+    return b.first.localeCompare(a.first) || a.batch.localeCompare(b.batch);
+  });
+}
+
+/** Delivery notes: approved and pending movements grouped by their reference number. */
+function noteRows() {
+  var map = {}, order = [];
+  S.data.movements.forEach(function (m) {
+    if (!m.reference || (m.status !== 'Approved' && m.status !== 'Pending')) return;
+    var n = map[m.reference];
+    if (!n) { n = map[m.reference] = { ref: m.reference, first: m.date, last: m.date, qty: 0, lines: 0, pending: 0, types: {}, batches: {}, wards: {}, officers: {} }; order.push(m.reference); }
+    n.lines += 1;
+    if (m.status === 'Pending') n.pending += 1;
+    n.qty += m.quantity;
+    n.types[m.type] = 1;
+    if (m.batch) n.batches[m.batch] = 1;
+    n.wards[m.wardId] = 1;
+    if (m.officer) n.officers[m.officer] = 1;
+    if (m.date < n.first) n.first = m.date;
+    if (m.date > n.last) n.last = m.date;
+  });
+  return order.map(function (k) { return map[k]; }).sort(function (a, b) { return b.last.localeCompare(a.last) || a.ref.localeCompare(b.ref); });
+}
+
+function quarterOf(date) { return date.slice(0, 4) + '-Q' + (Math.floor((Number(date.slice(5, 7)) - 1) / 3) + 1); }
+function quarterRange(year, q) {
+  var m1 = (q - 1) * 3 + 1, m3 = m1 + 2;
+  var last = new Date(Date.UTC(year, m3, 0)).getUTCDate();
+  return { from: year + '-' + String(m1).padStart(2, '0') + '-01', to: year + '-' + String(m3).padStart(2, '0') + '-' + last };
+}
+
+function servicesHtml() {
+  var b = batchRows().filter(function (x) { return x.batch !== NO_BATCH; });
+  var openB = b.filter(function (x) { return x.atProduction > 0; }).length;
+  var notes = noteRows();
+  var inst = total(S.rowsBy.Instant);
+  var q = quarterOf(today());
+  var qr = quarterRange(Number(q.slice(0, 4)), Number(q.slice(-1)));
+  var qDist = approved().filter(function (m) { return m.type === TYPES[2] && m.date >= qr.from && m.date <= qr.to; })
+    .reduce(function (a, m) { return a + m.quantity; }, 0);
+  var tile = function (go, title, value, sub) {
+    return '<button class="tile" data-go="' + go + '"><span class="t-title">' + title + '</span><span class="t-value">' + value + '</span><span class="t-sub">' + sub + '</span></button>';
+  };
+  return '<div class="card"><div class="card-head"><h3>Card Services</h3><span class="muted">Open a section for details</span></div><div class="tiles">' +
+    tile('batches', 'Produce card by batch', fmt(b.length) + ' batch' + (b.length === 1 ? '' : 'es'), fmt(openB) + ' still have cards at production') +
+    tile('notes', 'Card form delivery notes', fmt(notes.length) + ' note' + (notes.length === 1 ? '' : 's'), notes.length ? 'latest ' + esc(notes[0].last) : 'none recorded yet') +
+    tile('movements', 'Card trackers', fmt(S.data.movements.length) + ' movement' + (S.data.movements.length === 1 ? '' : 's'), S.pendingCount ? fmt(S.pendingCount) + ' waiting for approval' : 'none waiting for approval') +
+    tile('instant', 'Instant cards', fmt(inst.inStore) + ' in store', fmt(inst.distributed) + ' issued to the field') +
+    tile('summary', 'Card summary', fmt(total(S.rows).distributed) + ' distributed', 'totals by state, LGA and ward') +
+    tile('report', 'Quarterly report', esc(q.replace('-', ' ')), fmt(qDist) + ' cards distributed this quarter') +
+    '</div></div>';
+}
+
+function viewBatches(el) {
+  var rows = batchRows();
+  var n = function (v) { return '<td class="num' + (v < 0 ? ' neg' : '') + '">' + fmt(v) + '</td>'; };
+  el.innerHTML = '<div class="card"><div class="card-head"><h2>Produce card by batch</h2><span class="muted">' + fmt(rows.filter(function (r) { return r.batch !== NO_BATCH; }).length) + ' batches</span></div>' +
+    '<p class="muted" style="margin-top:0">Each production batch with the cards sent, received back, issued and still outstanding. Enter the batch number when recording a movement. Only approved movements are counted.</p>' +
+    '<div class="table-wrap"><table><thead><tr><th>Batch no.</th><th>Card type</th><th>Dates</th><th class="num">States</th><th class="num">Wards</th>' +
+    '<th class="num">Sent to production</th><th class="num">Received</th><th class="num">Still at production</th><th class="num">Distributed</th><th class="num">Damaged / lost</th><th class="num">In store</th><th></th></tr></thead><tbody>' +
+    (rows.length ? '' : '<tr><td colspan="12" class="muted">No movements yet.</td></tr>') +
+    rows.map(function (r) {
+      return '<tr><td><b>' + (r.batch === NO_BATCH ? '<span class="muted">No batch number</span>' : esc(r.batch)) + '</b>' +
+        (r.pending ? '<br><span class="muted">' + r.pending + ' waiting for approval</span>' : '') + '</td>' +
+        '<td>' + esc(Object.keys(r.types).join(', ')) + '</td><td style="white-space:nowrap">' + esc(r.first === r.last ? r.first : r.first + ' to ' + r.last) + '</td>' +
+        n(Object.keys(r.states).length) + n(Object.keys(r.wardSet).length) +
+        n(r.ordered) + n(r.received) + n(r.atProduction) + n(r.distributed) + n(r.damaged) + n(r.inStore) +
+        '<td><button class="btn sm" data-batch="' + esc(r.batch) + '">Movements</button></td></tr>';
+    }).join('') + '</tbody></table></div></div>';
+  el.querySelectorAll('[data-batch]').forEach(function (b) {
+    b.onclick = function () { S.mv = Object.assign(S.mv, { batch: b.dataset.batch, ref: '', q: '', status: '', type: '', card: '', state: '', from: '', to: '' }); S.view = 'movements'; renderShell(); };
+  });
+}
+
+function viewNotes(el) {
+  var rows = noteRows();
+  var q = (S.notesQ || '').toLowerCase();
+  var list = rows.filter(function (r) { return !q || (r.ref + ' ' + Object.keys(r.batches).join(' ') + ' ' + Object.keys(r.officers).join(' ')).toLowerCase().indexOf(q) >= 0; });
+  el.innerHTML = '<div class="card"><div class="card-head"><h2>Card form delivery notes</h2><span class="muted">' + fmt(list.length) + ' notes</span></div>' +
+    '<p class="muted" style="margin-top:0">Every delivery note number entered on a movement, with what it covered. Movements without a delivery note number are not listed here.</p>' +
+    '<div class="filters"><input id="n-q" placeholder="Search delivery note, batch or officer" value="' + esc(S.notesQ || '') + '"></div>' +
+    '<div class="table-wrap"><table><thead><tr><th>Delivery note no.</th><th>Date</th><th>Movement types</th><th>Batches</th><th class="num">Wards</th><th class="num">Cards</th><th>Officer</th><th></th></tr></thead><tbody>' +
+    (list.length ? '' : '<tr><td colspan="8" class="muted">No delivery notes recorded yet.</td></tr>') +
+    list.slice(0, 500).map(function (r) {
+      return '<tr><td><b>' + esc(r.ref) + '</b>' + (r.pending ? '<br><span class="muted">' + r.pending + ' line(s) waiting for approval</span>' : '') + '</td>' +
+        '<td style="white-space:nowrap">' + esc(r.first === r.last ? r.first : r.first + ' to ' + r.last) + '</td>' +
+        '<td>' + esc(Object.keys(r.types).join(', ')) + '</td><td>' + esc(Object.keys(r.batches).join(', ')) + '</td>' +
+        '<td class="num">' + fmt(Object.keys(r.wards).length) + '</td><td class="num">' + fmt(r.qty) + '</td>' +
+        '<td>' + esc(Object.keys(r.officers).join(', ')) + '</td><td><button class="btn sm" data-ref="' + esc(r.ref) + '">Movements</button></td></tr>';
+    }).join('') + '</tbody></table></div></div>';
+  searchBox('#n-q', function (v) { S.notesQ = v; });
+  el.querySelectorAll('[data-ref]').forEach(function (b) {
+    b.onclick = function () { S.mv = Object.assign(S.mv, { ref: b.dataset.ref, batch: '', q: '', status: '', type: '', card: '', state: '', from: '', to: '' }); S.view = 'movements'; renderShell(); };
+  });
+}
+
+function viewInstant(el) {
+  var rows = S.rowsBy.Instant;
+  var t = total(rows);
+  var kp = function (k, v, sub) { return '<div class="kpi"><div class="k">' + k + '</div><div class="v">' + v + '</div><div class="s">' + sub + '</div></div>'; };
+  var states = stateRows(rows).filter(function (r) { return r.ordered || r.received || r.distributed || r.damaged; });
+  el.innerHTML = '<div class="kpis">' +
+    kp('Instant cards ordered', fmt(t.ordered), 'sent to production') +
+    kp('Received', fmt(t.received), fmt(t.atProduction) + ' still at production') +
+    kp('Issued to the field', fmt(t.distributed), 'instant cards given out') +
+    kp('In store', '<span class="' + (t.inStore < 0 ? 'neg' : '') + '">' + fmt(t.inStore) + '</span>', fmt(t.damaged) + ' damaged / lost') +
+    '</div><div class="card"><div class="card-head"><h3>Instant cards by state</h3><span class="muted">Only movements recorded with card type "Instant"</span></div>' +
+    (states.length ? sumTable(states, 'state', true) : '<p class="muted">No instant card movements yet. Choose card type "Instant cards" when recording a movement.</p>') + '</div>';
+  bindDrill(el, 'state');
+}
+
+function quarterData(year, q) {
+  var r = quarterRange(year, q);
+  var inQ = approved().filter(function (m) { return m.date >= r.from && m.date <= r.to; });
+  var upTo = approved().filter(function (m) { return m.date <= r.to; });
+  var flow = {}, byState = {};
+  TYPES.forEach(function (t) { flow[t] = 0; });
+  inQ.forEach(function (m) {
+    flow[m.type] += m.quantity;
+    var w = S.byId[m.wardId] || {};
+    var st = byState[w.state] = byState[w.state] || Object.assign(blank(), { state: w.state });
+    addMove(st, m);
+  });
+  var end = blank();
+  upTo.forEach(function (m) { addMove(end, m); });
+  end.head = total(S.rows).head; finish(end);
+  var cards = {};
+  CARD_TYPES.forEach(function (c) { cards[c] = inQ.filter(function (m) { return m.cardType === c && m.type === TYPES[2]; }).reduce(function (a, m) { return a + m.quantity; }, 0); });
+  var states = Object.keys(byState).sort().map(function (k) { return finish(byState[k]); });
+  return { range: r, count: inQ.length, flow: flow, end: end, cards: cards, states: states,
+    batches: uniq(inQ.map(function (m) { return m.batch; }).filter(Boolean)).length,
+    notes: uniq(inQ.map(function (m) { return m.reference; }).filter(Boolean)).length };
+}
+
+function viewReport(el) {
+  var f = S.rep, cur = quarterOf(today());
+  if (!f.year) { f.year = cur.slice(0, 4); f.q = cur.slice(-1); }
+  var years = uniq(S.data.movements.map(function (m) { return m.date.slice(0, 4); }).concat([cur.slice(0, 4)])).sort().reverse();
+  var d = quarterData(Number(f.year), Number(f.q));
+  var row = function (k, v) { return '<tr><td>' + k + '</td><td class="num">' + v + '</td></tr>'; };
+  el.innerHTML = '<div class="card"><div class="card-head"><h2>Quarterly card services report</h2>' +
+    '<button class="btn primary" id="r-dl">Download as Excel</button></div>' +
+    '<div class="filters" style="max-width:420px">' + sel('rp-y', years.map(function (y) { return [y, y]; }), f.year) +
+    sel('rp-q', [['1', 'Q1 (Jan to Mar)'], ['2', 'Q2 (Apr to Jun)'], ['3', 'Q3 (Jul to Sep)'], ['4', 'Q4 (Oct to Dec)']], f.q) + '</div>' +
+    '<p class="muted" style="margin-top:0">' + esc(d.range.from) + ' to ' + esc(d.range.to) + '. Approved movements only. ' + fmt(d.count) + ' movements, ' +
+    fmt(d.batches) + ' batches, ' + fmt(d.notes) + ' delivery notes in this quarter.</p>' +
+    '<div class="grid g2"><div><h3 style="margin-bottom:8px">Activity in the quarter</h3><div class="table-wrap"><table><tbody>' +
+    TYPES.map(function (t) { return row(esc(t), fmt(d.flow[t])); }).join('') +
+    row('of which personalised cards distributed', fmt(d.cards.Personalised)) + row('of which instant cards distributed', fmt(d.cards.Instant)) +
+    '</tbody></table></div></div><div><h3 style="margin-bottom:8px">Position at end of quarter</h3><div class="table-wrap"><table><tbody>' +
+    row('Total cards ordered to date', fmt(d.end.ordered)) + row('Still at production', fmt(d.end.atProduction)) +
+    row('In store', fmt(d.end.inStore)) + row('Distributed to date', fmt(d.end.distributed)) +
+    row('Coverage of current head count', pct(d.end.coverage)) + '</tbody></table></div></div></div>' +
+    '<h3 style="margin:16px 0 8px">Activity by state in the quarter</h3>' +
+    (d.states.length ? '<div class="table-wrap"><table><thead><tr><th>State</th><th class="num">Sent to production</th><th class="num">Received</th><th class="num">Distributed</th><th class="num">Damaged / lost</th></tr></thead><tbody>' +
+      d.states.map(function (r) { return '<tr><td>' + esc(r.state) + '</td><td class="num">' + fmt(r.ordered) + '</td><td class="num">' + fmt(r.received) + '</td><td class="num">' + fmt(r.distributed) + '</td><td class="num">' + fmt(r.damaged) + '</td></tr>'; }).join('') +
+      '</tbody></table></div>' : '<p class="muted">No approved movements in this quarter.</p>') + '</div>';
+  $('#rp-y').onchange = function () { f.year = this.value; renderView(); };
+  $('#rp-q').onchange = function () { f.q = this.value; renderView(); };
+  $('#r-dl').onclick = function () { downloadReport(Number(f.year), Number(f.q), d); };
+}
+
+function downloadReport(year, q, d) {
+  if (typeof XLSX === 'undefined') return toast('The Excel tool did not load. Check your internet connection and reload.', 'err');
+  var aoa = [['Card Services Report: Q' + q + ' ' + year], [d.range.from + ' to ' + d.range.to + '. Approved movements only. Prepared ' + today() + ' by ' + S.user.fullName + '.'], [],
+    ['Activity in the quarter', 'Cards']].concat(TYPES.map(function (t) { return [t, d.flow[t]]; }))
+    .concat([['Personalised cards distributed', d.cards.Personalised], ['Instant cards distributed', d.cards.Instant], ['Movements recorded', d.count],
+      ['Production batches involved', d.batches], ['Delivery notes', d.notes], [],
+      ['Position at end of quarter', 'Cards'], ['Total ordered to date', d.end.ordered], ['Still at production', d.end.atProduction],
+      ['In store', d.end.inStore], ['Distributed to date', d.end.distributed], ['Coverage of current head count (%)', Math.round(d.end.coverage * 1000) / 10], [],
+      ['State', 'Sent to production', 'Received', 'Distributed', 'Damaged / lost']])
+    .concat(d.states.map(function (r) { return [r.state, r.ordered, r.received, r.distributed, r.damaged]; }));
+  var wb = XLSX.utils.book_new(), ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [{ wch: 40 }, { wch: 18 }, { wch: 12 }, { wch: 12 }, { wch: 14 }];
+  XLSX.utils.book_append_sheet(wb, ws, 'Q' + q + ' ' + year);
+  XLSX.writeFile(wb, 'Card_Services_Report_Q' + q + '_' + year + '.xlsx');
+  toast('Report downloaded.');
 }
 
 /* ---------------- Ward register ---------------- */
@@ -712,9 +959,9 @@ var IMPORT = {
   },
   movements: {
     title: 'Import movements from Excel',
-    help: 'Use a sheet with the columns <b>Date, Ward ID, Movement Type, Quantity</b> and optionally <b>Community, Reference No., Officer, Approved By, Remarks</b>. ' +
+    help: 'Use a sheet with the columns <b>Date, Ward ID, Movement Type, Quantity</b> and optionally <b>Community, Reference No., Batch No., Card Type, Officer, Approved By, Remarks</b>. ' +
       'Imported movements are saved as approved, so only import records that were already checked. Balance checks are not applied to imports.',
-    map: { date: 'date', referenceno: 'reference', reference: 'reference', wardid: 'wardId', community: 'community', movementtype: 'type', type: 'type', quantity: 'quantity', officer: 'officer', approvedby: 'approvedBy', remarks: 'remarks' },
+    map: { date: 'date', referenceno: 'reference', reference: 'reference', wardid: 'wardId', community: 'community', batchno: 'batch', batch: 'batch', cardtype: 'cardType', movementtype: 'type', type: 'type', quantity: 'quantity', officer: 'officer', approvedby: 'approvedBy', remarks: 'remarks' },
     required: ['date', 'wardId', 'type', 'quantity'],
     chunk: 400,
     action: 'importMovements'
@@ -872,11 +1119,14 @@ function exportExcel() {
   var commRows = [['Ward ID', 'State', 'LGA', 'Ward', 'Community']];
   wardsSorted.forEach(function (r) { commList(r).forEach(function (c) { commRows.push([r.id, r.state, r.lga, r.ward, c]); }); });
   add('Communities', commRows, [14, 14, 20, 26, 34]);
-  add('Movements Log', [['Movement ID', 'Date', 'Reference No.', 'Ward ID', 'State', 'LGA', 'Ward', 'Community', 'Movement Type', 'Quantity', 'Officer (handled by)', 'Entered By', 'Entered At', 'Status', 'Approved By', 'Approved At', 'Remarks', 'Status Note']]
+  add('Batches', [['Batch No.', 'Card Type', 'First Date', 'Last Date', 'Sent to Production', 'Received', 'Still at Production', 'Distributed', 'Damaged / Lost', 'In Store']]
+    .concat(batchRows().map(function (r) { return [r.batch === NO_BATCH ? '(no batch number)' : r.batch, Object.keys(r.types).join(', '), r.first, r.last, r.ordered, r.received, r.atProduction, r.distributed, r.damaged, r.inStore]; })),
+    [18, 16, 12, 12, 14, 12, 14, 12, 12, 12]);
+  add('Movements Log', [['Movement ID', 'Date', 'Reference No.', 'Batch No.', 'Card Type', 'Ward ID', 'State', 'LGA', 'Ward', 'Community', 'Movement Type', 'Quantity', 'Officer (handled by)', 'Entered By', 'Entered At', 'Status', 'Approved By', 'Approved At', 'Remarks', 'Status Note']]
     .concat(S.data.movements.map(function (m) {
       var w = S.byId[m.wardId] || {};
-      return [m.id, m.date, m.reference, m.wardId, w.state || '', w.lga || '', w.ward || '', m.community || '', m.type, m.quantity, m.officer, m.recordedBy, m.recordedAt, m.status, m.approvedBy, m.approvedAt, m.remarks, m.note];
-    })), [12, 11, 16, 14, 12, 16, 22, 22, 24, 10, 20, 14, 18, 10, 20, 18, 30, 30]);
+      return [m.id, m.date, m.reference, m.batch, m.cardType, m.wardId, w.state || '', w.lga || '', w.ward || '', m.community || '', m.type, m.quantity, m.officer, m.recordedBy, m.recordedAt, m.status, m.approvedBy, m.approvedAt, m.remarks, m.note];
+    })), [12, 11, 16, 14, 12, 14, 12, 16, 22, 22, 24, 10, 20, 14, 18, 10, 20, 18, 30, 30]);
   XLSX.writeFile(wb, 'Card_Tracking_' + today() + '.xlsx');
   toast('Excel file downloaded.');
 }
